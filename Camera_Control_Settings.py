@@ -1,0 +1,141 @@
+import socket
+import struct
+
+
+class CanonVISCAEncoderController:
+    """
+    Canon CR-N300 VISCA Controller with Encoder Feedback
+    
+    Features:
+    - Motion control (pan/tilt speed & direction)
+    - Encoder position queries for accurate endstop protection
+    - Relative position tracking from home/midpoint
+    """
+
+    def __init__(self, camera_ip, port=52381):
+        """Initialize VISCA UDP socket connection to camera."""
+        self.camera_ip = camera_ip
+        self.port = port
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(0.2)  # 200ms timeout for encoder queries
+        self.sequence_number = 1
+        
+        # Midpoint / Origin storage (set by set_midpoint or initialization)
+        self.midpoint_pan = 0
+        self.midpoint_tilt = 0
+
+    def _send_packet(self, payload_type, payload):
+        """Constructs VISCA-over-IP header and sends packet over UDP.
+
+        Payload Types: b'\x01\x00' = Command, b'\x01\x10' = Inquiry
+        """
+        header = (
+            payload_type
+            + struct.pack(">H", len(payload))
+            + struct.pack(">I", self.sequence_number)
+        )
+        packet = header + payload
+        self.sequence_number += 1
+        self.sock.sendto(packet, (self.camera_ip, self.port))
+
+    def move(self, pan_direction, tilt_direction, pan_speed=0x08, tilt_speed=0x08):
+        """Send motion command to camera.
+
+        Args:
+            pan_direction: 0x01=left, 0x02=right, 0x03=stop
+            tilt_direction: 0x01=up, 0x02=down, 0x03=stop
+            pan_speed: Motor speed (0x00=stop, 0x01-0x18)
+            tilt_speed: Motor speed (0x00=stop, 0x01-0x18)
+        """
+        payload = bytes(
+            [
+                0x81,
+                0x01,
+                0x06,
+                0x01,
+                int(pan_speed),
+                int(tilt_speed),
+                int(pan_direction),
+                int(tilt_direction),
+                0xFF,
+            ]
+        )
+        self._send_packet(b"\x01\x00", payload)
+
+    def stop(self):
+        """Stop all camera movement."""
+        self.move(pan_direction=0x03, tilt_direction=0x03, pan_speed=0x00, tilt_speed=0x00)
+
+    def get_position(self):
+        """
+        Query camera encoders and return raw (pan, tilt) values.
+
+        Returns:
+            tuple of (pan, tilt) as signed 16-bit integers, or (None, None) on failure
+        """
+        inquiry_payload = b"\x81\x09\x06\x12\xFF"
+        try:
+            self._send_packet(b"\x01\x10", inquiry_payload)
+            data, _ = self.sock.recvfrom(1024)
+
+            # Response structure: Header (8 bytes) + Payload (11 bytes)
+            # Payload format: 90 50 0p 0p 0p 0p 0t 0t 0t 0t FF
+            if len(data) >= 19 and data[8] == 0x90 and data[9] == 0x50:
+                payload = data[8:]
+
+                # Extract pan nibbles (bytes 2, 3, 4, 5) - 16-bit value
+                pan = (
+                    ((payload[2] & 0x0F) << 12)
+                    | ((payload[3] & 0x0F) << 8)
+                    | ((payload[4] & 0x0F) << 4)
+                    | (payload[5] & 0x0F)
+                )
+
+                # Extract tilt nibbles (bytes 6, 7, 8, 9) - 16-bit value
+                tilt = (
+                    ((payload[6] & 0x0F) << 12)
+                    | ((payload[7] & 0x0F) << 8)
+                    | ((payload[8] & 0x0F) << 4)
+                    | (payload[9] & 0x0F)
+                )
+
+                # Convert from unsigned 16-bit to signed integer (two's complement)
+                if pan > 0x7FFF:
+                    pan -= 0x10000
+                if tilt > 0x7FFF:
+                    tilt -= 0x10000
+
+                return pan, tilt
+        except socket.timeout:
+            print("VISCA Inquiry Timeout")
+        except Exception as e:
+            print(f"Position Inquiry Error: {e}")
+
+        return None, None
+
+    def set_midpoint(self):
+        """
+        Save current physical camera location as the midpoint / origin (0, 0).
+
+        Records encoder values at this position for relative tracking calculations.
+        """
+        pan, tilt = self.get_position()
+        if pan is not None and tilt is not None:
+            self.midpoint_pan = pan
+            self.midpoint_tilt = tilt
+            print(f"Midpoint set at Pan: {pan}, Tilt: {tilt}")
+
+    def get_relative_position(self):
+        """
+        Return encoder delta from midpoint.
+
+        Returns:
+            tuple of (rel_pan, rel_tilt) - offset in encoder steps from midpoint,
+            or (None, None) if position query failed
+        """
+        pan, tilt = self.get_position()
+        if pan is not None and tilt is not None:
+            rel_pan = pan - self.midpoint_pan
+            rel_tilt = tilt - self.midpoint_tilt
+            return rel_pan, rel_tilt
+        return None, None
