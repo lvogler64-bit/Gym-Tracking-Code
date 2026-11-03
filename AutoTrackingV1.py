@@ -52,6 +52,11 @@ class Settings:
     SCAN_DURATION_SECONDS = 2.0  # How long to scan in each direction
     SCAN_SPEED_MULTIPLIER = 1.5  # Scan faster than normal tracking
 
+    # NEW: Target recovery protocol settings (directional-persistent mode)
+    TARGET_LOST_THRESHOLD_FRAMES = 3       # Frames to confirm target lost before initiating recovery
+    RECOVERY_SCAN_SPEED_NORMALIZED = 0x18   # Recovery scan speed (~2.5x faster than normal tracking)
+    TILT_STOP_CODE = 0x03                   # VISCA stop code for tilt during horizontal recovery scan
+
 
 # =============================================================================
 # ENCODER-BASED ENDSTOP CONFIGURATION
@@ -334,6 +339,11 @@ last_frame_angle_debug = None
 center_pan_encoder = 0
 center_tilt_encoder = 0
 
+# Target recovery protocol state variables
+target_missed_count = 0          # Counter for consecutive frames without target
+in_recovery_scan = False         # True when in directional-persistent recovery mode
+recovery_scan_direction = 0      # -1 (left), +1 (right), 0 (unknown)
+
 
 print("=" * 60)
 print("Canon CR-N300 Auto-Tracking System V2 (Encoder-Based Endstops)")
@@ -341,7 +351,7 @@ print(f"Target Class: {Settings.TARGET_CLASS_NAME.upper()}")
 print(f"Deadband: X={Settings.DEADBAND_X}px, Y={Settings.DEADBAND_Y}px")
 print(f"Zone Threshold: ±{Settings.ZONE_X_THRESHOLD*100}% from center")
 print(f"Switch Debounce: {Settings.SWITCH_DEBOUNCE_SECONDS}s")
-print("Recovery Mode: Scan for {Settings.SCAN_DURATION_SECONDS}s each direction")
+print("Recovery Mode: Directional-persistent scan until target found or endstop approached")
 print(f"[ENCODER] Pan Endstop Limit: ±{ENCODER_PAN_LIMIT} (PLACEHOLDER - CALIBRATION NEEDED)")
 print(f"[ENCODER] Tilt Endstop Limit: ±{ENCODER_TILT_LIMIT} (PLACEHOLDER - CALIBRATION NEEDED)")
 
@@ -505,35 +515,65 @@ while True:
                         last_switch_time = time.time()
                         target_lost_side = 0  # Reset scan direction
     
-    elif not in_scan_mode:
-        # Target lost - start scan mode if not already scanning
-        in_scan_mode = True
-        scan_start_time = time.time()
+    # Target recovery protocol (directional-persistent with endstop protection)
+    elif not in_recovery_scan and frame_count % 2 == 0:
+        # Check if target has been lost (using 3-frame threshold to prevent false positives)
+        if target_missed_count >= Settings.TARGET_LOST_THRESHOLD_FRAMES:
+            in_recovery_scan = True
+            recovery_scan_direction = target_lost_side if target_lost_side != 0 else (-1 if target_last_x < screen_center_x else 1)
+            target_missed_count = 0  # Reset counter
+            
+            # Start directional-persistent recovery scan at faster speed
+            if recovery_scan_direction < 0:  # Scan left
+                pan_dir, tilt_dir = 0x01, Settings.TILT_STOP_CODE
+            else:  # Scan right
+                pan_dir, tilt_dir = 0x02, Settings.TILT_STOP_CODE
+            
+            visca.move(pan_dir, tilt_dir, 
+                       Settings.RECOVERY_SCAN_SPEED_NORMALIZED, 
+                       Settings.TILT_STOP_CODE)
         
-        # Determine which direction to scan based on last known position
-        if target_lost_side == 0 or target_last_x < screen_center_x:
-            target_lost_side = -1  # Was on left or center, scan right first
-        else:
-            target_lost_side = 1   # Was on right, scan left
-        
-        # Start scanning in the determined direction
-        if target_lost_side < 0:  # Scanning left
-            visca.move(0x01, 0x03, Settings.SCAN_SPEED_MULTIPLIER, 0x03)  # Left, stop tilt
-        else:  # Scanning right
-            visca.move(0x02, 0x03, Settings.SCAN_SPEED_MULTIPLIER, 0x03)  # Right, stop tilt
+        target_missed_count += 1  # Increment counter if we haven't found target in this frame
     
-    elif in_scan_mode:
-        # Continue scanning in current direction
-        if target_lost_side < 0:  # Scanning left
-            visca.move(0x01, 0x03, Settings.SCAN_SPEED_MULTIPLIER, 0x03)
-        else:  # Scanning right
-            visca.move(0x02, 0x03, Settings.SCAN_SPEED_MULTIPLIER, 0x03)
+    elif in_recovery_scan:
+        # Continue scanning in the same direction until target is found or endstop approached
         
-        # Check if we've spent enough time scanning
-        time_since_target_lost = time.time() - scan_start_time
-        if time_since_target_lost >= Settings.SCAN_DURATION_SECONDS:
-            in_scan_mode = False
-            target_lost_side *= -1  # Switch direction for next scan
+        # Check if target was found (reset recovery mode)
+        if target_found:
+            in_recovery_scan = False
+            target_missed_count = 0
+            visca.stop()
+        else:
+            # ENCODER-BASED ENDSTOP PROTECTION DURING RECOVERY SCAN
+            pan_encoder, _ = visca.get_position()
+            
+            if pan_encoder is not None:
+                current_rel_pan = pan_encoder - center_pan_encoder
+                
+                # Safety margin of 15% (reverse when delta exceeds ±85 out of ±100)
+                safety_margin = ENCODER_PAN_LIMIT * 0.15
+                recovery_limit = ENCODER_PAN_LIMIT - safety_margin
+                
+                if abs(current_rel_pan) > recovery_limit:
+                    # Check if we're approaching the endstop in scanning direction
+                    should_reverse = False
+                    if recovery_scan_direction < 0 and current_rel_pan < -recovery_limit:
+                        should_reverse = True  # Approaching left endstop
+                    elif recovery_scan_direction > 0 and current_rel_pan > recovery_limit:
+                        should_reverse = True  # Approaching right endstop
+                    
+                    if should_reverse:
+                        visca.stop()
+                        print(f"[RECOVERY ENDSTOP] Reversing scan! Delta={current_rel_pan:.1f}, Limit=±{recovery_limit:.1f}")
+                        in_recovery_scan = False
+                        target_missed_count = 0
+                else:
+                    # Continue scanning in the same direction
+                    pan_dir, tilt_dir = (0x01 if recovery_scan_direction < 0 else 0x02), Settings.TILT_STOP_CODE
+                    
+                    visca.move(pan_dir, tilt_dir, 
+                               Settings.RECOVERY_SCAN_SPEED_NORMALIZED, 
+                               Settings.TILT_STOP_CODE)
     else:
         visca.stop()
     
@@ -568,6 +608,21 @@ while True:
     cv2.putText(annotated_frame, f"Z: {current_zone.upper()}", (10, 30), 
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
     
+    # Draw recovery scan state indicator
+    if in_recovery_scan:
+        cv2.putText(annotated_frame, "RECOVERING...", (width - 150, 30), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 3)
+        
+        # Draw recovery direction indicator arrow
+        if target_last_x < screen_center_x:
+            cv2.arrowedLine(annotated_frame, (screen_center_x, screen_center_y), 
+                           (int(screen_center_x + 100), screen_center_y),
+                           (0, 0, 255), 3, tipLength=0.5)
+        else:
+            cv2.arrowedLine(annotated_frame, (screen_center_x, screen_center_y), 
+                           (int(screen_center_x - 100), screen_center_y),
+                           (0, 0, 255), 3, tipLength=0.5)
+
     # Draw encoder debug info (optional)
     if pan_encoder is not None and tilt_encoder is not None:
         rel_pan = pan_encoder - center_pan_encoder
