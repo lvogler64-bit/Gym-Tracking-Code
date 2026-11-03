@@ -4,8 +4,16 @@ import cv2
 import torch
 from ultralytics import YOLO
 from pathlib import Path
-from visca_control import CanonViscaController
+from Camera_Control_Settings import CanonVISCAEncoderController
 
+
+# =============================================================================
+# CAMERA INPUT CONFIGURATION
+# =============================================================================
+# Choose input source: "rtsp://admin:password@192.168.2.163/rtpstream/config1" for live camera
+# or provide a local video file path (e.g., "Tracking Test Video.mp4")
+# Set to None/empty string to force RTSP stream mode
+CAMERA_INPUT_SOURCE = "Tracking Test Video.mp4"  # VIDEO MODE - Set to your test video filename
 
 # =============================================================================
 # CONFIGURATION CONSTANTS
@@ -14,9 +22,16 @@ from visca_control import CanonViscaController
 class Settings:
     """Centralized configuration for camera, tracking, and model settings."""
     
-    # 1. Camera & Network Setup
+    # 1. Camera & Network Setup (dynamic based on input source)
     CAMERA_IP = "192.168.2.163"
-    RTSP_URL = "rtsp://admin:yourpassword@192.168.2.163/rtpstream/config1"
+    
+    # Use video file if specified, otherwise use RTSP URL
+    if str(CAMERA_INPUT_SOURCE).lower().endswith(('.mp4', '.avi', '.mkv', '.mov')):
+        VIDEO_FILE_PATH = str(CAMERA_INPUT_SOURCE)
+        RTSP_URL = None
+    else:
+        VIDEO_FILE_PATH = None
+        RTSP_URL = "rtsp://admin:yourpassword@192.168.2.163/rtpstream/config1"
     
     # 2. Tracking Deadband & Speed Settings (pixels from center before movement)
     DEADBAND_X = 60   # Left/right tolerance before movement
@@ -30,7 +45,7 @@ class Settings:
     TARGET_CLASS_NAME = "action"  # Replace with your target class name
     
     # NEW: Zone-based tracking settings
-    ZONE_X_THRESHOLD = 0.30  # �30% of screen width for switching zones
+    ZONE_X_THRESHOLD = 0.30  # ±30% of screen width for switching zones
     SWITCH_DEBOUNCE_SECONDS = 0.5  # Wait before switching zones
     
     # Target loss recovery settings
@@ -39,8 +54,19 @@ class Settings:
 
 
 # =============================================================================
-# ANGLE TRACKING SETTINGS - TODO: CALIBRATION REQUIRED ON PHYSICAL CAMERA
+# ENCODER-BASED ENDSTOP CONFIGURATION
 # =============================================================================
+# ⚠️ IMPORTANT: These are PLACEHOLDER VALUES - MUST BE CALIBRATED ON PHYSICAL CAMERA
+# 
+# Calibration workflow:
+# 1. Center camera physically, run initialization to record center position
+# 2. Manually pan camera to physical endstop in each direction
+# 3. Check encoder delta values and adjust limits accordingly
+#
+# Format: ±value (absolute value used for comparison, e.g., ±100 means range is -100 to +100)
+ENCODER_PAN_LIMIT = 100         # PLACEHOLDER - Pan endstop threshold (encoder steps), represents ± limit
+ENCODER_TILT_LIMIT = 500        # PLACEHOLDER - Tilt endstop threshold (encoder steps), represents ± limit
+
 
 # Home position timestamp when camera is initialized/centered
 HOME_POSITION_TIMESTAMP = None
@@ -54,7 +80,7 @@ ANGLE_LIMIT_DEGREES = 38
 # TODO: Calibrate these values based on actual camera-to-sensor distance
 # ESTIMATED_PAN_DISTANCE_FULL_SCREEN is the horizontal distance (in mm) that 
 # corresponds to moving the camera so the target travels one full screen width
-ESTIMATED_PAN_DISTANCE_FULL_SCREEN = 100  # Placeholder - measure on physical camera. Lower value = more sensitive angle tracking (will trigger endstops sooner for testing)
+ESTIMATED_PAN_DISTANCE_FULL_SCREEN = 100  # Placeholder - measure on physical camera
 
 # TODO: This is an average pan velocity when tracking a stationary target
 AVG_PAN_VELOCITY = 50.0  # Placeholder in arbitrary units per second
@@ -70,8 +96,8 @@ DEBUG_ANGLE_TRACKING = True  # Set DEBUG_ANGLE_TRACKING = True to enable
 # Device selection for model inference
 device = "mps" if torch.backends.mps.is_available() else "cpu"
 
-# Initialize VISCA controller
-visca = CanonViscaController(camera_ip=Settings.CAMERA_IP)
+# Initialize VISCA controller with encoder support
+visca = CanonVISCAEncoderController(camera_ip=Settings.CAMERA_IP)
 
 
 # =============================================================================
@@ -82,22 +108,33 @@ def initialize_camera_fixed_center():
     """
     Initialize camera with fixed-center pan tracking.
     
-    Sends VISCA stop command to center camera, records home times tamp,
-    and prepares cumulative angle tracking from this position.
-    
-    TODO: Future enhancement - query encoder if supported by camera model
+    Sends VISCA stop command to center camera, records home timestamp,
+    and sets midpoint for encoder-based relative tracking.
     """
-    print("[ANGLE TRACKING] Initializing camera at fixed center...")
+    print("[ENCODER] Initializing camera at fixed center...")
     
     # Send VISCA stop command (stops current motor movement)
-    visca.move(pan_direction=0x03, tilt_direction=0x03, pan_speed=0x00, tilt_speed=0x00)
+    visca.stop()
     
-    # TODO: Try to query encoder position if camera supports it
-    try:
-        # encoder_values = visca.get_encoder_position()  # Uncomment when camera supports it
-        print(f"[FALLBACK] Using velocity estimation method (encoder query not available)")
-    except Exception as e:
-        print(f"[FALLBACK] Using velocity estimation: {e}")
+    # Record encoder position at home (center) - CRITICAL FOR ENDSTOP PROTECTION
+    global center_pan_encoder, center_tilt_encoder
+    
+    pan, tilt = visca.get_position()
+    
+    if pan is not None and tilt is not None:
+        center_pan_encoder = pan
+        center_tilt_encoder = tilt
+        
+        # Set midpoint for relative tracking calculations
+        visca.set_midpoint()
+        
+        print(f"[ENCODER] Center position recorded:")
+        print(f"  Absolute Pan: {center_pan_encoder}, Tilt: {center_tilt_encoder}")
+        print(f"  [NOTE] These are placeholder limits (±{ENCODER_PAN_LIMIT}, ±{ENCODER_TILT_LIMIT})")
+        print(f"      Calibrate by panning to physical endstop and checking deltas!")
+    else:
+        # NO FALLBACK - Encoder is required for V2 operation
+        exit("ERROR: Encoder query failed at initialization - tracking cannot continue without encoder feedback")
     
     # Record home timestamp and zero cumulative offset
     global HOME_POSITION_TIMESTAMP, CUMULATIVE_PAN_OFFSET_X
@@ -108,10 +145,9 @@ def initialize_camera_fixed_center():
     CUMULATIVE_PAN_OFFSET_X = 0.0
     
     # Log configuration summary
-    print(f"[ANGLE TRACKING] Home position initialized at {time.strftime('%H:%M:%S')}")
-    print(f"[ANGLE TRACKING] Angle limit: �{ANGLE_LIMIT_DEGREES}� from center")
-    print(f"[ANGLE TRACKING] Estimated pan distance full-screen: {ESTIMATED_PAN_DISTANCE_FULL_SCREEN}")
-    print(f"[ANGLE TRACKING] Average pan velocity estimate: {AVG_PAN_VELOCITY}")
+    print(f"[ENCODER] Home position initialized at {time.strftime('%H:%M:%S')}")
+    print(f"[ENCODER] Pan limit: ±{ENCODER_PAN_LIMIT} encoder steps (PLACEHOLDER)")
+    print(f"[ENCODER] Tilt limit: ±{ENCODER_TILT_LIMIT} encoder steps (PLACEHOLDER)")
 
 
 def calculate_current_angle(cumulative_offset, time_since_home):
@@ -129,7 +165,6 @@ def calculate_current_angle(cumulative_offset, time_since_home):
         return 0.0
     
     # Calculate angle based on cumulative offset and velocity
-    # Formula: angle = (offset / full_screen_distance) * ANGLE_LIMIT_DEGREES * 2
     estimated_angle = (cumulative_offset / ESTIMATED_PAN_DISTANCE_FULL_SCREEN) * \
                       ANGLE_LIMIT_DEGREES * 2
     
@@ -153,7 +188,7 @@ def estimate_pan_velocity_and_distance():
     
     # Estimate velocity based on accumulated offset over time
     if time_since_home > 0:
-        estimated_distance = abs(CUMULATIVE_PAN_OFFSET_X) * (time_since_home / 1.0)  # Scale factor
+        estimated_distance = abs(CUMULATIVE_PAN_OFFSET_X) * (time_since_home / 1.0)
         estimated_velocity = CUMULATIVE_PAN_OFFSET_X / time_since_home if time_since_home > 0 else AVG_PAN_VELOCITY
     else:
         estimated_distance = 0.0
@@ -178,7 +213,7 @@ def load_model(model_path):
 # Get absolute path to model file relative to script location
 SCRIPT_DIR = Path(__file__).resolve().parent
 MODEL_PATH = (
-    SCRIPT_DIR / "Setv9_v5_E300_ActionBallUpWeightP55.pt"
+    SCRIPT_DIR / SCRIPT_DIR / "Setv9_v5_E300_ActionBallUpWeightP55.pt"
 )
 print(f"Loading model from: {MODEL_PATH}")
 model = load_model(MODEL_PATH)
@@ -195,7 +230,7 @@ class ThreadedRTSPStream:
         # Optimize opencv parameters for lower-latency streaming
         self.cap = cv2.VideoCapture(url)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        self.cap.set(cv2.CAP_PROP_FPS, 30)  # Cap FPS to prevent overload
+        self.cap.set(cv2.CAP_PROP_FPS, 30)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, -1)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, -1)
         
@@ -218,7 +253,7 @@ class ThreadedRTSPStream:
             status, frame = self.cap.read()
             if status and frame is not None:
                 with self.lock:
-                    self.frame = frame  # No copy - direct reference for efficiency
+                    self.frame = frame
                     self.status = status
                 # Signal main thread that new frame is available
                 self._frame_ready.set()
@@ -250,13 +285,25 @@ class ThreadedRTSPStream:
 # MAIN EXECUTION LOOP
 # =============================================================================
 
-stream = ThreadedRTSPStream(Settings.RTSP_URL)
+# Initialize camera input (supports both RTSP stream and video files)
+if Settings.VIDEO_FILE_PATH:
+    # Video file mode - use standard OpenCV
+    print(f"[INPUT] Using video file: {Settings.VIDEO_FILE_PATH}")
+    stream = cv2.VideoCapture(Settings.VIDEO_FILE_PATH)
+    stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    stream.set(cv2.CAP_PROP_FPS, 30)
+else:
+    # RTSP stream mode - use ThreadedRTSPStream for low latency
+    print(f"[INPUT] Using RTSP stream: {Settings.RTSP_URL}")
+    stream = ThreadedRTSPStream(Settings.RTSP_URL)
 
-# Give thread time to initialize (non-blocking approach)
-time.sleep(0.5)  # Reduced from 1s for faster startup
-ret, initial_frame = stream.read_no_wait()
+# Give video file time to initialize (non-blocking approach)
+if not Settings.VIDEO_FILE_PATH:
+    time.sleep(0.5)
+
+ret, initial_frame = stream.read()
 if initial_frame is None:
-    print("Error: Unable to connect to RTSP stream.")
+    print("Error: Unable to open input source (video file or camera).")
     exit()
 
 height, width, _ = initial_frame.shape
@@ -283,14 +330,20 @@ scan_start_time = 0
 angle_tracking_initialized = False
 last_frame_angle_debug = None
 
+# Encoder state tracking (initialized at camera center)
+center_pan_encoder = 0
+center_tilt_encoder = 0
+
 
 print("=" * 60)
-print("Canon CR-N300 Auto-Tracking System (Zone-Based)")
+print("Canon CR-N300 Auto-Tracking System V2 (Encoder-Based Endstops)")
 print(f"Target Class: {Settings.TARGET_CLASS_NAME.upper()}")
 print(f"Deadband: X={Settings.DEADBAND_X}px, Y={Settings.DEADBAND_Y}px")
-print(f"Zone Threshold: �{Settings.ZONE_X_THRESHOLD*100}% from center")
+print(f"Zone Threshold: ±{Settings.ZONE_X_THRESHOLD*100}% from center")
 print(f"Switch Debounce: {Settings.SWITCH_DEBOUNCE_SECONDS}s")
 print("Recovery Mode: Scan for {Settings.SCAN_DURATION_SECONDS}s each direction")
+print(f"[ENCODER] Pan Endstop Limit: ±{ENCODER_PAN_LIMIT} (PLACEHOLDER - CALIBRATION NEEDED)")
+print(f"[ENCODER] Tilt Endstop Limit: ±{ENCODER_TILT_LIMIT} (PLACEHOLDER - CALIBRATION NEEDED)")
 
 # Initialize angle tracking if not already done
 if not angle_tracking_initialized:
@@ -301,10 +354,11 @@ if not angle_tracking_initialized:
 print("=" * 60)
 
 while True:
-    # Optimized frame read with event-based synchronization
-    ret, frame = stream.read(wait=True)
+    # Optimized frame read with event-based synchronization (adapted for both RTSP and file)
+    ret, frame = stream.read() if Settings.VIDEO_FILE_PATH else stream.read(wait=True)
     if not ret or frame is None:
-        continue
+        print("[WARNING] Failed to read frame from input source")
+        break
     
     frame_count += 1
     
@@ -345,38 +399,62 @@ while True:
             error_x = target_x - screen_center_x
             error_y = target_y - screen_center_y
             
-            # Optimize: pre-calculate deadband comparisons once
-            if abs(error_x) > Settings.DEADBAND_X:
-                pan_dir = 0x02 if error_x > 0 else 0x01
-                pan_ratio = min(abs(error_x) / screen_center_x, 1.0)
-                
-                # ENDSTOP LOGIC: Calculate estimated new position and check boundaries
-                estimated_new_position = CUMULATIVE_PAN_OFFSET_X + (error_x * Settings.MAX_PAN_SPEED / screen_center_x)
-                
-                # Calculate angle threshold in pixel-equivalent units
-                ANGLE_THRESHOLD_PIXELS = (ESTIMATED_PAN_DISTANCE_FULL_SCREEN / 2)
-                
-                # Check right endstop boundary
-                if estimated_new_position > ANGLE_THRESHOLD_PIXELS:
-                    pan_speed = 0x00  # Block horizontal movement at limit
-                    print(f"[ENDSTOP] Right boundary hit! Position: {estimated_new_pixel:.1f} > {ANGLE_THRESHOLD_PIXELS}")
-                else:
-                    pan_speed = max(int(pan_ratio * Settings.MAX_PAN_SPEED), 0x02)
-                
-                # Check left endstop boundary  
-                if estimated_new_position < -ANGLE_THRESHOLD_PIXELS:
-                    pan_speed = 0x00  # Block horizontal movement at limit
-                    print(f"[ENDSTOP] Left boundary hit! Position: {estimated_new_position:.1f} < {-ANGLE_THRESHOLD_PIXELS}")
-            else:
-                pan_dir = 0x03  # Stop
+            # Get current encoder position from camera
+            pan_encoder, tilt_encoder = visca.get_position()
             
-            if abs(error_y) > Settings.DEADBAND_Y:
+            # ENCODER-BASED ENDSTOP PROTECTION (CRITICAL!)
+            if pan_encoder is not None and tilt_encoder is not None:
+                # Calculate relative positions from center encoder
+                rel_pan = pan_encoder - center_pan_encoder
+                rel_tilt = tilt_encoder - center_tilt_encoder
+                
+                print(f"[ENCODER DEBUG] Current: Pan={rel_pan}, Tilt={rel_tilt}")
+                
+                # Check PAN endstop - BLOCK movement if at limit (PLACEHOLDER LIMITS)
+                if abs(rel_pan) > ENCODER_PAN_LIMIT:
+                    pan_speed = 0x00  # BLOCK horizontal movement at limit
+                    print(f"[ENDSTOP] PAN LIMIT! Delta={rel_pan}, Limit=±{ENCODER_PAN_LIMIT}")
+                else:
+                    # Normal tracking speed calculation
+                    if abs(error_x) > Settings.DEADBAND_X:
+                        pan_dir = 0x02 if error_x > 0 else 0x01
+                        pan_ratio = min(abs(error_x) / screen_center_x, 1.0)
+                        pan_speed = max(int(pan_ratio * Settings.MAX_PAN_SPEED), 0x02)
+                    else:
+                        pan_dir = 0x03  # Stop
+                        pan_speed = 0x00
+                
+                # Check TILT endstop - BLOCK movement if at limit (PLACEHOLDER LIMITS)
+                if abs(rel_tilt) > ENCODER_TILT_LIMIT:
+                    tilt_speed = 0x00  # BLOCK vertical movement at limit
+                    print(f"[ENDSTOP] TILT LIMIT! Delta={rel_tilt}, Limit=±{ENCODER_TILT_LIMIT}")
+                else:
+                    # Normal tracking speed calculation
+                    if abs(error_y) > Settings.DEADBAND_Y:
+                        tilt_dir = 0x02 if error_y > 0 else 0x01
+                        tilt_ratio = min(abs(error_y) / screen_center_y, 1.0)
+                        tilt_speed = max(int(tilt_ratio * Settings.MAX_TILT_SPEED), 0x02)
+                    else:
+                        tilt_dir = 0x03  # Stop
+                        tilt_speed = 0x00
+                    
+            else:
+                # Encoder failed - use default speeds (no endstop protection!)
+                print("[WARNING] Encoder query failed - using default speeds without endstop protection")
+                
+                if abs(error_x) > Settings.DEADBAND_X:
+                    pan_dir = 0x02 if error_x > 0 else 0x01
+                    pan_ratio = min(abs(error_x) / screen_center_x, 1.0)
+                    pan_speed = max(int(pan_ratio * Settings.MAX_PAN_SPEED), 0x02)
+                else:
+                    pan_dir = 0x03
+                    pan_speed = 0x00
+                
                 tilt_dir = 0x02 if error_y > 0 else 0x01
                 tilt_ratio = min(abs(error_y) / screen_center_y, 1.0)
                 tilt_speed = max(int(tilt_ratio * Settings.MAX_TILT_SPEED), 0x02)
-            else:
-                tilt_dir = 0x03  # Stop
             
+            # Send VISCA command with calculated speeds
             visca.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
             break
     
@@ -396,35 +474,36 @@ while True:
             if time_elapsed >= Settings.SWITCH_DEBOUNCE_SECONDS:
                 # Jump camera to new position based on last known target
                 
-                # ENDSTOP LOGIC: Check if zone switch would exceed angle limit
-                x_delta = target_last_x - screen_center_x
+                # Get encoder position before zone switch for endstop check
+                pan_encoder, _ = visca.get_position()
                 
-                # Estimate new cumulative offset after zone switch
-                estimated_new_offset = CUMULATIVE_PAN_OFFSET_X + (x_delta * Settings.MAX_PAN_SPEED / screen_center_x)
-                
-                ANGLE_THRESHOLD_PIXELS = (ESTIMATED_PAN_DISTANCE_FULL_SCREEN / 2)
-                
-                if abs(estimated_new_offset) > ANGLE_THRESHOLD_PIXELS:
-                    # Block zone switch - send stop command
-                    visca.move(0x03, 0x03, 0x00, 0x00)
-                    print(f"[ENDSTOP ZONE] Blocked zone switch! Estimated position {estimated_new_offset:.1f} exceeds limit")
-                else:
-                    # Proceed with zone switch normally
-                    y_delta = screen_center_y - target_y  # Invert Y for VISCA
+                # ENCODER-BASED ENDSTOP PROTECTION FOR ZONE SWITCHES
+                if pan_encoder is not None:
+                    current_rel_pan = pan_encoder - center_pan_encoder
                     
-                    # Calculate required pan/tilt speed based on delta
-                    pan_speed = min(abs(x_delta) // 20, Settings.MAX_PAN_SPEED)
-                    tilt_speed = abs(y_delta) // 15 if y_delta > 0 else 0x03
+                    x_delta = target_last_x - screen_center_x
+                    # Estimate new offset after jump
+                    estimated_new_offset = current_rel_pan + (x_delta * Settings.MAX_PAN_SPEED / screen_center_x)
                     
-                    # Determine direction (1=left/up, 2=right/down, 3=stop)
-                    pan_dir = 2 if x_delta > 0 else 1  # Right or Left
-                    tilt_dir = 2 if y_delta > 0 else 1
-                    
-                    visca.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
-                    
-                    current_zone = target_zone
-                    last_switch_time = time.time()
-                    target_lost_side = 0  # Reset scan direction
+                    # Check if zone switch would exceed encoder limit (PLACEHOLDER LIMIT)
+                    if abs(estimated_new_offset) > ENCODER_PAN_LIMIT:
+                        visca.stop()
+                        print(f"[ENDSTOP ZONE] Blocked! Current={current_rel_pan}, EstimatedNew={estimated_new_offset:.1f}")
+                    else:
+                        # Proceed with zone switch normally
+                        y_delta = screen_center_y - target_y  # Invert Y for VISCA
+                        
+                        pan_speed = min(abs(x_delta) // 20, Settings.MAX_PAN_SPEED)
+                        tilt_speed = abs(y_delta) // 15 if y_delta > 0 else 0x03
+                        
+                        pan_dir = 2 if x_delta > 0 else 1
+                        tilt_dir = 2 if y_delta > 0 else 1
+                        
+                        visca.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
+                        
+                        current_zone = target_zone
+                        last_switch_time = time.time()
+                        target_lost_side = 0  # Reset scan direction
     
     elif not in_scan_mode:
         # Target lost - start scan mode if not already scanning
@@ -470,7 +549,7 @@ while True:
     cv2.drawMarker(annotated_frame, (screen_center_x, screen_center_y),
                    (255, 0, 0), cv2.MARKER_CROSS, 20, 2)
     
-    # Draw zone boundaries (red dashed lines at �30%) - Option C active
+    # Draw zone boundaries (red dashed lines at ±30%) - Option C active
     zone_x = int(screen_center_x * Settings.ZONE_X_THRESHOLD)
     cv2.line(annotated_frame, 
              (int(screen_center_x - zone_x), 0), 
@@ -489,20 +568,17 @@ while True:
     cv2.putText(annotated_frame, f"Z: {current_zone.upper()}", (10, 30), 
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
     
-    # Draw zone labels - Option B commented out per request
-    # cv2.putText(annotated_frame, "LEFT ZONE", (10, height-30), 
-    #             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-
-    # cv2.putText(annotated_frame, "RIGHT ZONE", (width - 170, height-30), 
-    #             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    # Draw encoder debug info (optional)
+    if pan_encoder is not None and tilt_encoder is not None:
+        rel_pan = pan_encoder - center_pan_encoder
+        rel_tilt = tilt_encoder - center_tilt_encoder
+        
+        cv2.putText(annotated_frame, f"ENC PAN: {rel_pan}", (10, 80), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        cv2.putText(annotated_frame, f"ENC TILT: {rel_tilt}", (10, 110), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
     
-    # Draw scan mode indicator - Option A commented out per request
-    # if in_scan_mode:
-    #     time_remaining = int(Settings.SCAN_DURATION_SECONDS - (time.time() - scan_start_time))
-    #     cv2.putText(annotated_frame, f"SCAN MODE: {time_remaining}s", (10, height-30), 
-    #                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-    
-    # TODO: Angle-based pan endstop visualization (toggle via DEBUG_ANGLE_TRACKING)
+    # Draw angle-based pan endstop visualization (toggle via DEBUG_ANGLE_TRACKING)
     if DEBUG_ANGLE_TRACKING and angle_tracking_initialized:
         # Calculate current estimated angle
         time_since_home = time.time() - HOME_POSITION_TIMESTAMP
@@ -514,7 +590,7 @@ while True:
         else:
             last_frame_angle_debug = current_angle
             
-            # Draw orange boundary lines at �38� (visual representation on screen)
+            # Draw orange boundary lines at ±38° (visual representation on screen)
             boundary_fraction = ANGLE_LIMIT_DEGREES / 2  # 38 degrees from center
             boundary_pixel_x = int(width * boundary_fraction / ANGLE_LIMIT_DEGREES)
             
@@ -528,7 +604,7 @@ while True:
                      (width - boundary_pixel_x, height),
                      (0, 165, 255), 3)  # Orange right boundary
             
-            # Draw warning line if within 10% of threshold (�3.4 degrees)
+            # Draw warning line if within 10% of threshold (±3.4 degrees)
             warning_fraction = (ANGLE_LIMIT_DEGREES * 0.9) / ANGLE_LIMIT_DEGREES
             warning_pixel_x = int(width * warning_fraction / ANGLE_LIMIT_DEGREES)
             
@@ -538,9 +614,9 @@ while True:
                      (255, 165, 0), 2)  # Yellow warning
             
             # Top-left display: angle counter and limit indicator
-            cv2.putText(annotated_frame, f"PAN: {current_angle:+.1f}�", (10, 60), 
+            cv2.putText(annotated_frame, f"PAN: {current_angle:+.1f}°", (10, 60), 
                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-            cv2.putText(annotated_frame, f"LIM: �{ANGLE_LIMIT_DEGREES}�", (10, 90), 
+            cv2.putText(annotated_frame, f"LIM: ±{ANGLE_LIMIT_DEGREES}°", (10, 90), 
                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
             
             # Warning message when within 10% of threshold
@@ -549,14 +625,14 @@ while True:
                 cv2.putText(annotated_frame, warning_text, (10, height-30), 
                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     
-    cv2.imshow("Canon CR-N300 Auto-Tracking", annotated_frame)
+    cv2.imshow("Canon CR-N300 Auto-Tracking V2", annotated_frame)
     
     # Optimized waitKey: only poll for exit key periodically
     if frame_count % 5 == 0:
         if cv2.waitKey(1) & 0xFF == ord("q"):
             visca.stop()
-            print("\\nExiting...")
+            print("\nExiting...")
             break
 
-stream.stop()
+stream.stop() if hasattr(stream, 'stop') else stream.release()
 cv2.destroyAllWindows()
