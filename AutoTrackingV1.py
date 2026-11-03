@@ -327,10 +327,6 @@ last_switch_time = 0         # Timestamp of last zone switch
 target_last_x = screen_center_x  # Last known target X position before loss
 target_lost_side = 0         # -1 (left), +1 (right), 0 (unknown)
 
-# Scan mode state variables
-in_scan_mode = False
-scan_start_time = 0
-
 # Angle tracking state
 angle_tracking_initialized = False
 last_frame_angle_debug = None
@@ -374,11 +370,22 @@ while True:
     
     # Run inference on every second frame to optimize pipeline load
     if frame_count % 2 == 0:
-        results = model(frame, device=device, verbose=False)
-        latest_result = results[0]
+        try:
+            results = model(frame, device=device, verbose=False)
+            latest_result = results[0]
+        except Exception as e:
+            print(f"[WARNING] Model inference error: {e}")
+            latest_result = None
     
     target_found = False
     annotated_frame = frame.copy()
+    
+    # Query encoder positions for this frame (needed for both tracking and debug display)
+    try:
+        pan_encoder, tilt_encoder = visca.get_position()
+    except Exception as e:
+        print(f"[ERROR] Encoder query failed: {e}")
+        pan_encoder, tilt_encoder = None, None
     
     # Draw bounding boxes first (only if inference completed)
     if latest_result is not None:
@@ -408,9 +415,6 @@ while True:
             # Calculate offset from center
             error_x = target_x - screen_center_x
             error_y = target_y - screen_center_y
-            
-            # Get current encoder position from camera
-            pan_encoder, tilt_encoder = visca.get_position()
             
             # ENCODER-BASED ENDSTOP PROTECTION (CRITICAL!)
             if pan_encoder is not None and tilt_encoder is not None:
@@ -545,40 +549,44 @@ while True:
             visca.stop()
         else:
             # ENCODER-BASED ENDSTOP PROTECTION DURING RECOVERY SCAN
-            pan_encoder, _ = visca.get_position()
-            
-            if pan_encoder is not None:
-                current_rel_pan = pan_encoder - center_pan_encoder
+            try:
+                pan_encoder, _ = visca.get_position()
                 
-                # Safety margin of 15% (reverse when delta exceeds ±85 out of ±100)
-                safety_margin = ENCODER_PAN_LIMIT * 0.15
-                recovery_limit = ENCODER_PAN_LIMIT - safety_margin
-                
-                if abs(current_rel_pan) > recovery_limit:
-                    # Check if we're approaching the endstop in scanning direction
-                    should_reverse = False
-                    if recovery_scan_direction < 0 and current_rel_pan < -recovery_limit:
-                        should_reverse = True  # Approaching left endstop
-                    elif recovery_scan_direction > 0 and current_rel_pan > recovery_limit:
-                        should_reverse = True  # Approaching right endstop
+                if pan_encoder is not None:
+                    current_rel_pan = pan_encoder - center_pan_encoder
                     
-                    if should_reverse:
-                        visca.stop()
-                        print(f"[RECOVERY ENDSTOP] Reversing scan! Delta={current_rel_pan:.1f}, Limit=±{recovery_limit:.1f}")
-                        in_recovery_scan = False
-                        target_missed_count = 0
-                else:
-                    # Continue scanning in the same direction
-                    pan_dir, tilt_dir = (0x01 if recovery_scan_direction < 0 else 0x02), Settings.TILT_STOP_CODE
+                    # Safety margin of 15% (reverse when delta exceeds ±85 out of ±100)
+                    safety_margin = ENCODER_PAN_LIMIT * 0.15
+                    recovery_limit = ENCODER_PAN_LIMIT - safety_margin
                     
-                    visca.move(pan_dir, tilt_dir, 
-                               Settings.RECOVERY_SCAN_SPEED_NORMALIZED, 
-                               Settings.TILT_STOP_CODE)
+                    if abs(current_rel_pan) > recovery_limit:
+                        # Check if we're approaching the endstop in scanning direction
+                        should_reverse = False
+                        if recovery_scan_direction < 0 and current_rel_pan < -recovery_limit:
+                            should_reverse = True  # Approaching left endstop
+                        elif recovery_scan_direction > 0 and current_rel_pan > recovery_limit:
+                            should_reverse = True  # Approaching right endstop
+                        
+                        if should_reverse:
+                            visca.stop()
+                            print(f"[RECOVERY ENDSTOP] Reversing scan! Delta={current_rel_pan:.1f}, Limit=±{recovery_limit:.1f}")
+                            in_recovery_scan = False
+                            target_missed_count = 0
+                    else:
+                        # Continue scanning in the same direction
+                        pan_dir, tilt_dir = (0x01 if recovery_scan_direction < 0 else 0x02), Settings.TILT_STOP_CODE
+                        
+                        visca.move(pan_dir, tilt_dir, 
+                                   Settings.RECOVERY_SCAN_SPEED_NORMALIZED, 
+                                   Settings.TILT_STOP_CODE)
+            except Exception as e:
+                print(f"[ERROR] Encoder query failed during recovery scan: {e}")
+                visca.stop()
     else:
         visca.stop()
     
-    # Only stop if no target found (avoids constant stop/start cycling)
-    if not target_found and not in_scan_mode:
+    # Only stop if no target found and not in recovery scan (avoids constant stop/start cycling)
+    if not target_found and not in_recovery_scan:
         visca.stop()
     
     # Draw deadband box and center crosshair
