@@ -1,0 +1,69 @@
+import urllib.request
+import urllib.error
+
+# Camera Configuration
+CAMERA_IP = "192.168.2.163"  # Replace with your Canon CR-N300 IP address
+PORT = 80                    # Default XC Protocol HTTP port (use 443 for HTTPS)
+
+# If authentication is enabled on your camera, fill these in (otherwise leave as None):
+USERNAME = "admin"  # e.g., "admin"
+PASSWORD = "tcsSoundBooth!"  # e.g., "camera_password"
+
+
+def get_xc_info(ip: str, port: int) -> dict:
+    """
+    Sends an HTTP GET request to the XC Protocol info endpoint
+    and parses the plain-text key-value output into a dictionary.
+    """
+    url = f"http://{ip}:{port}/-wvhttp-01-/info.cgi"
+
+    # Set up HTTP Digest/Basic Auth handler if credentials are provided
+    if USERNAME and PASSWORD:
+        password_mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        password_mgr.add_password(None, url, USERNAME, PASSWORD)
+        handler = urllib.request.HTTPDigestAuthHandler(password_mgr)
+        opener = urllib.request.build_opener(handler)
+        urllib.request.install_opener(opener)
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Python-XC-Client"})
+
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            body = response.read().decode("utf-8")
+            
+            # Parse plain-text response (lines are formatted as "key=value" or "key:=value")
+            data = {}
+            for line in body.splitlines():
+                if "=" in line:
+                    # Split on first '=' or ':=' delimiter
+                    key, val = line.replace(":=", "=").split("=", 1)
+                    data[key.strip()] = val.strip()
+
+            return data
+
+    except urllib.error.URLError as e:
+        print(f"Connection Error: {e}")
+        return {}
+
+
+def query_encoder_position():
+    print(f"Querying position via XC Protocol from {CAMERA_IP}...")
+    info_data = get_xc_info(CAMERA_IP, PORT)
+
+    if not info_data:
+        print("Failed to retrieve camera data.")
+        return
+
+    # Extract Pan, Tilt, and Zoom parameters (c.1.pan, c.1.tilt, c.1.zoom)
+    pan = info_data.get("c.1.pan")
+    tilt = info_data.get("c.1.tilt")
+    zoom = info_data.get("c.1.zoom")
+
+    print("\n--- Encoder Positions ---")
+    print(f"Pan  Position: {pan}")
+    print(f"Tilt Position: {tilt}")
+    print(f"Zoom Position: {zoom}")
+
+
+if __name__ == "__main__":
+    query_encoder_position()
