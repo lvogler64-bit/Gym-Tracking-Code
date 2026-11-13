@@ -5,12 +5,6 @@ Canon CR-N300 Auto-Tracking System using XC Protocol with encoder-based tracking
 
 This script controls a Canon PTZ camera via HTTP XC Protocol for live RTSP streams.
 Uses hardcoded encoder values (-38 center, -3819 left, +3819 right) for 100% range utilization.
-
-Requirements:
-- Canon CR-N300 or compatible PTZ camera with XC Protocol support
-- Camera IP on local network (default: 192.168.2.163)
-- XC Protocol enabled on camera (HTTP port default: 80)
-- YOLO model for object detection
 """
 
 import threading
@@ -22,6 +16,7 @@ import cv2
 import torch
 from ultralytics import YOLO
 from pathlib import Path
+
 
 # =============================================================================
 # CONFIGURATION CONSTANTS
@@ -38,25 +33,40 @@ class Settings:
     XC_PORT = 80          # Default HTTP port (use 443 for HTTPS)
     XC_USERNAME = None    # Set to camera username if authentication is enabled
     XC_PASSWORD = None    # Set to camera password if authentication is enabled
+    ENCODER_POLL_HZ = 10  # Background polling rate for info.cgi
     
     # 2. Tracking Deadband & Speed Settings (pixels from center before movement)
-    DEADBAND_X = 60   # Left/right tolerance before movement
-    DEADBAND_Y = 50   # Up/down tolerance
+    DEADBAND_X = 60    # Left/right tolerance before movement
+    DEADBAND_Y = 100   # Up/down tolerance
     
-    # 3. Speed Control (XC protocol speed range is typically 1 to 16)
-    MAX_PAN_SPEED = 12    # Pan motor max speed
-    MAX_TILT_SPEED = 10   # Tilt motor max speed
+    # 3. Speed Control (Canon CR-N300 XC protocol range: 1 to 100)
+    MAX_PAN_SPEED = 60    # Pan motor max speed (1-100)
+    MAX_TILT_SPEED = 12   # Tilt motor max speed (1-100)
     
     # 4. Object Detection Settings
     TARGET_CLASS_NAME = "action"  # Replace with your target class name
     
     # Zone-based tracking settings
-    ZONE_X_THRESHOLD = 0.30  # ±30% of screen width for switching zones
-    SWITCH_DEBOUNCE_SECONDS = 0.5  # Wait before switching zones
+    ZONE_X_THRESHOLD = 0.30       # ±30% of screen width for switching zones
+    SWITCH_DEBOUNCE_SECONDS = 0.5 # Wait before switching zones
     
     # Target loss recovery settings
-    SCAN_DURATION_SECONDS = 2.0  # How long to scan in each direction
-    SCAN_SPEED_MULTIPLIER = 1.5  # Scan faster than normal tracking
+    SCAN_DURATION_SECONDS = 2.0   # How long to scan in each direction
+    SCAN_SPEED_MULTIPLIER = 1.5   # Scan faster than normal tracking
+
+
+# =============================================================================
+# ENCODER TRACKING SETTINGS
+# =============================================================================
+
+CENTER_ENCODER = -38          # Encoder value at center position
+LEFT_ENDSTOP = -3819          # Left endstop encoder value
+RIGHT_ENDSTOP = 3819          # Right endstop encoder value
+SAFE_LIMIT_STEPS = 3819       # Maximum encoder delta from center in steps
+
+DEBUG_ENCODER_TRACKING = True
+CONTROLLER_MODE = "real"
+ENABLE_MODEL_INFERENCE = True
 
 
 # =============================================================================
@@ -66,17 +76,21 @@ class Settings:
 class CanonXCController:
     """
     HTTP Controller for Canon PTZ cameras using the Canon XC Protocol.
-    Replaces VISCA-over-IP socket communication with non-blocking REST requests.
+    Uses non-blocking HTTP requests for movement and a background thread for encoder polling.
     """
-    def __init__(self, camera_ip: str, port: int = 80, username: str = None, password: str = None):
+    def __init__(self, camera_ip: str, port: int = 80, username: str = None,
+                 password: str = None, poll_hz: float = 10.0):
         self.camera_ip = camera_ip
         self.port = port
         self.username = username
         self.password = password
         self.last_cmd = None
-        self._lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._pos_lock = threading.Lock()
+        self._stopped = False
 
-        # Configure HTTP Authentication if credentials are provided
+        self._cached_position = {"pan": CENTER_ENCODER, "tilt": 0, "zoom": 0}
+
         if self.username and self.password:
             base_url = f"http://{self.camera_ip}:{self.port}/-wvhttp-01-/"
             password_mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
@@ -85,12 +99,32 @@ class CanonXCController:
             opener = urllib.request.build_opener(handler)
             urllib.request.install_opener(opener)
 
+        # Start background encoder polling thread so main loop never blocks on HTTP
+        self._poll_interval = 1.0 / poll_hz if poll_hz > 0 else 0.1
+        self._poll_thread = threading.Thread(target=self._poll_encoder_loop, daemon=True)
+        self._poll_thread.start()
+
+    def _poll_encoder_loop(self):
+        while not self._stopped:
+            try:
+                pos = self.get_encoder_position()
+                with self._pos_lock:
+                    self._cached_position = pos
+            except Exception:
+                pass
+            time.sleep(self._poll_interval)
+
+    def get_cached_position(self) -> dict:
+        """Returns latest encoder position instantly without network blocking."""
+        with self._pos_lock:
+            return self._cached_position.copy()
+
     def _send_request(self, params: dict):
         query = urllib.parse.urlencode(params)
         url = f"http://{self.camera_ip}:{self.port}/-wvhttp-01-/control.cgi?{query}"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Python-XC-Client"})
-            with urllib.request.urlopen(req, timeout=0.5) as resp:
+            with urllib.request.urlopen(req, timeout=0.5):
                 pass
         except Exception as e:
             print(f"[XC ERROR] HTTP request failed: {e}")
@@ -98,9 +132,9 @@ class CanonXCController:
     def _send_async(self, params: dict):
         """Dispatches command in a background thread and ignores duplicate commands."""
         cmd_tuple = tuple(sorted(params.items()))
-        with self._lock:
+        with self._cmd_lock:
             if cmd_tuple == self.last_cmd:
-                return  # Skip redundant HTTP request if movement parameters haven't changed
+                return
             self.last_cmd = cmd_tuple
 
         threading.Thread(target=self._send_request, args=(params,), daemon=True).start()
@@ -108,31 +142,25 @@ class CanonXCController:
     def move(self, pan_direction: int, tilt_direction: int, pan_speed: int, tilt_speed: int):
         """
         Translates directional pan/tilt inputs into Canon XC HTTP drive commands.
-        
-        Directions:
-            1 or 0x01: Left / Up
-            2 or 0x02: Right / Down
-            3 or 0x03: Stop
+        Directions: 1/0x01 = Left/Up, 2/0x02 = Right/Down, 3/0x03 = Stop
         """
         params = {}
 
-        # Pan Direction & Speed
-        if pan_direction in (1, 0x01):
+        if pan_direction in (1, 0x01) and pan_speed > 0:
             params["pan"] = "left"
-            params["pan.speed"] = max(1, min(int(pan_speed), 16))
-        elif pan_direction in (2, 0x02):
+            params["pan.speed"] = max(1, min(int(pan_speed), 100))
+        elif pan_direction in (2, 0x02) and pan_speed > 0:
             params["pan"] = "right"
-            params["pan.speed"] = max(1, min(int(pan_speed), 16))
+            params["pan.speed"] = max(1, min(int(pan_speed), 100))
         else:
             params["pan"] = "stop"
 
-        # Tilt Direction & Speed
-        if tilt_direction in (1, 0x01):
+        if tilt_direction in (1, 0x01) and tilt_speed > 0:
             params["tilt"] = "up"
-            params["tilt.speed"] = max(1, min(int(tilt_speed), 16))
-        elif tilt_direction in (2, 0x02):
+            params["tilt.speed"] = max(1, min(int(tilt_speed), 100))
+        elif tilt_direction in (2, 0x02) and tilt_speed > 0:
             params["tilt"] = "down"
-            params["tilt.speed"] = max(1, min(int(tilt_speed), 16))
+            params["tilt.speed"] = max(1, min(int(tilt_speed), 100))
         else:
             params["tilt"] = "stop"
 
@@ -142,11 +170,15 @@ class CanonXCController:
         """Sends immediate stop command for both Pan and Tilt."""
         self._send_async({"pan": "stop", "tilt": "stop"})
 
+    def close(self):
+        self._stopped = True
+        self.stop()
+
     def get_encoder_position(self) -> dict:
         """Queries the camera position metadata from info.cgi endpoint."""
         url = f"http://{self.camera_ip}:{self.port}/-wvhttp-01-/info.cgi"
         req = urllib.request.Request(url, headers={"User-Agent": "Python-XC-Client"})
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
             body = resp.read().decode("utf-8")
             data = {}
             for line in body.splitlines():
@@ -154,82 +186,49 @@ class CanonXCController:
                     k, v = line.replace(":=", "=").split("=", 1)
                     data[k.strip()] = v.strip()
             return {
-                "pan": int(data.get("c.1.pan", 0)),
+                "pan": int(data.get("c.1.pan", CENTER_ENCODER)),
                 "tilt": int(data.get("c.1.tilt", 0)),
-                "zoom": int(data.get("c.1.zoom", 0))
+                "zoom": int(data.get("c.1.zoom", 0)),
             }
-
-
-# =============================================================================
-# ENCODER TRACKING SETTINGS - HARDCODED VALUES (NO CALIBRATION NEEDED)
-# =============================================================================
-
-# Hardcoded encoder values from camera specification
-CENTER_ENCODER = -38          # Encoder value at center position
-LEFT_ENDSTOP = -3819          # Left endstop encoder value
-RIGHT_ENDSTOP = 3819          # Right endstop encoder value
-
-# Safe limit is 100% of full range (allows camera to reach actual endstops)
-SAFE_LIMIT_STEPS = 3819       # Maximum encoder delta from center in steps
-
-# Toggle debug visualization overlay for encoder positions
-DEBUG_ENCODER_TRACKING = True
-
-# Controller mode: "real" uses XC Protocol over HTTP
-CONTROLLER_MODE = "real"
-
-# Enable/Disable model inference (set to False to test without AI detection)
-ENABLE_MODEL_INFERENCE = True
 
 
 # =============================================================================
 # GLOBAL INITIALIZATION
 # =============================================================================
 
-# Device selection for model inference
 device = "mps" if torch.backends.mps.is_available() else "cpu"
 
-# Initialize controller (XC Protocol over HTTP for Canon CR-N300)
 print(f"[CONTROLLER] Using real XC Protocol controller (CONTROLLER_MODE={CONTROLLER_MODE})")
 xc_controller = CanonXCController(
     camera_ip=Settings.CAMERA_IP,
     port=Settings.XC_PORT,
     username=Settings.XC_USERNAME,
-    password=Settings.XC_PASSWORD
+    password=Settings.XC_PASSWORD,
+    poll_hz=Settings.ENCODER_POLL_HZ,
 )
 
-# Initialize camera with encoder-based pan tracking
+
 def initialize_camera_fixed_center():
-    """
-    Initialize camera with encoder-based pan tracking.
-    Sends stop command via XC protocol, queries actual encoder position, and logs configuration.
-    """
+    """Sends stop command via XC protocol, queries initial encoder position, and logs limits."""
     print("[ENCODER TRACKING] Initializing camera at fixed center...")
-    
-    # Send XC stop command (stops current motor movement)
-    xc_controller.move(pan_direction=0x03, tilt_direction=0x03, pan_speed=0x00, tilt_speed=0x00)
-    
-    # Query actual encoder position from camera
+    xc_controller.stop()
+
     try:
         encoder_values = xc_controller.get_encoder_position()
         current_pan = encoder_values["pan"]
-        print(f"[ENCODER TRACKING] Current encoder position: pan={current_pan}, tilt={encoder_values['tilt']}, zoom={encoder_values['zoom']}")
-        
-        # Log actual center encoder value for reference
+        print(
+            f"[ENCODER TRACKING] Current encoder position: pan={current_pan}, "
+            f"tilt={encoder_values['tilt']}, zoom={encoder_values['zoom']}"
+        )
         print(f"[ENCODER TRACKING] Center encoder value: {CENTER_ENCODER}")
         print(f"[ENCODER TRACKING] Left endstop: {LEFT_ENDSTOP} (delta: {LEFT_ENDSTOP - CENTER_ENCODER:+d} steps)")
         print(f"[ENCODER TRACKING] Right endstop: {RIGHT_ENDSTOP} (delta: {RIGHT_ENDSTOP - CENTER_ENCODER:+d} steps)")
     except Exception as e:
         print(f"[FALLBACK] Encoder query failed, using default values: {e}")
-        current_pan = CENTER_ENCODER
-    
-    # Log configuration summary
+
     print(f"[ENCODER TRACKING] Safe limit: ±{SAFE_LIMIT_STEPS} encoder steps from center")
-    print(f"[ENCODER TRACKING] Full range utilization enabled (100% to endstops)")
 
-initialize_camera_fixed_center()
 
-# Load YOLO model
 def load_model(model_path):
     """Load YOLO model with error handling."""
     try:
@@ -240,11 +239,11 @@ def load_model(model_path):
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-MODEL_PATH = (
-    SCRIPT_DIR / "Setv9_v5_E300_ActionBallUpWeightP55.pt"
-)
-print(f"Loading model from: {MODEL_PATH}")
-model = load_model(MODEL_PATH)
+MODEL_PATH = SCRIPT_DIR / "Setv9_v5_E300_ActionBallUpWeightP55.pt"
+model = None
+if ENABLE_MODEL_INFERENCE:
+    print(f"Loading model from: {MODEL_PATH}")
+    model = load_model(MODEL_PATH)
 
 
 # =============================================================================
@@ -252,14 +251,12 @@ model = load_model(MODEL_PATH)
 # =============================================================================
 
 class ThreadedRTSPStream:
-    """Background thread for continuous RTSP frame capture (zero-copy)."""
+    """Background thread for continuous RTSP frame capture."""
     
     def __init__(self, url):
         self.cap = cv2.VideoCapture(url)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.cap.set(cv2.CAP_PROP_FPS, 30)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, -1)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, -1)
         
         self.status, self.frame = self.cap.read()
         self.stopped = False
@@ -328,9 +325,6 @@ target_lost_side = 0
 in_scan_mode = False
 scan_start_time = 0
 
-angle_tracking_initialized = False
-encoder_position_cache = {}  # Cache last encoder reading for delta calculation
-
 print("=" * 60)
 print("Canon CR-N300 Auto-Tracking System (XC Protocol - Encoder Based)")
 print(f"Target Class: {Settings.TARGET_CLASS_NAME.upper()}")
@@ -341,10 +335,8 @@ print(f"Recovery Mode: Scan for {Settings.SCAN_DURATION_SECONDS}s each direction
 print(f"Encoder Limits: Center={CENTER_ENCODER}, Left={LEFT_ENDSTOP}, Right={RIGHT_ENDSTOP}")
 print(f"Safe Range: ±{SAFE_LIMIT_STEPS} steps from center (100%)")
 
-if not angle_tracking_initialized:
-    initialize_camera_fixed_center()
-    angle_tracking_initialized = True
-    encoder_position_cache = xc_controller.get_encoder_position()  # Cache initial position
+initialize_camera_fixed_center()
+print("=" * 60)
 
 while True:
     ret, frame = stream.read(wait=True)
@@ -353,28 +345,37 @@ while True:
     
     frame_count += 1
     
-    if frame_count % 2 == 0:
+    if ENABLE_MODEL_INFERENCE and model is not None and frame_count % 2 == 0:
         results = model(frame, device=device, verbose=False)
         latest_result = results[0]
     
     target_found = False
+    error_x = 0
+    error_y = 0
+    target_x, target_y = screen_center_x, screen_center_y
     annotated_frame = frame.copy()
+
+    # Non-blocking read of latest cached encoder position
+    current_encoder = xc_controller.get_cached_position()["pan"]
+    encoder_delta = current_encoder - CENTER_ENCODER
     
     if latest_result is not None:
         annotated_frame = latest_result.plot(img=annotated_frame)
         
         for box in latest_result.boxes:
             class_id = int(box.cls[0])
-            class_name = model.names[class_id]
+            class_name = model.names[class_id].lower()
             
             if class_name != target_class_lower:
                 continue
             
             target_found = True
+            in_scan_mode = False
             
             coords = box.xyxy[0]
             x1, y1, x2, y2 = int(coords[0]), int(coords[1]), int(coords[2]), int(coords[3])
             target_x, target_y = (x1 + x2) // 2, (y1 + y2) // 2
+            target_last_x = target_x  # Keep last known X updated for zone & scan logic
             
             cv2.circle(annotated_frame, (target_x, target_y), 8, (0, 0, 255), -1)
             cv2.line(annotated_frame, (screen_center_x, screen_center_y),
@@ -382,41 +383,37 @@ while True:
             
             error_x = target_x - screen_center_x
             error_y = target_y - screen_center_y
+
+            # Initialize speeds so they are always defined
+            pan_dir = 0x03
+            pan_speed = 0
+            tilt_dir = 0x03
+            tilt_speed = 0
             
             if abs(error_x) > Settings.DEADBAND_X:
                 pan_dir = 0x02 if error_x > 0 else 0x01
+                move_sign = 1 if error_x > 0 else -1
                 pan_ratio = min(abs(error_x) / screen_center_x, 1.0)
+                candidate_speed = max(int(pan_ratio * Settings.MAX_PAN_SPEED), 2)
                 
-                # Query current encoder position and calculate delta from center
-                current_encoder = xc_controller.get_encoder_position()["pan"]
-                encoder_delta = current_encoder - CENTER_ENCODER
+                # Project movement in the INTENDED direction (move_sign)
+                projected_encoder = current_encoder + (move_sign * candidate_speed)
                 
-                # Calculate projected new position if movement occurs
-                pan_speed_val = max(int(pan_ratio * Settings.MAX_PAN_SPEED), 0x02)
-                
-                # Projected encoder delta (simple linear estimation)
-                projected_delta = encoder_delta + (encoder_delta / abs(encoder_delta) if encoder_delta != 0 else 1) * pan_speed_val
-                
-                # Check right boundary (positive delta)
-                if projected_delta > SAFE_LIMIT_STEPS:
-                    pan_speed_val = 0x00
-                    print(f"[ENDSTOP] Right boundary hit! Encoder delta: {projected_delta:+d} > {SAFE_LIMIT_STEPS}")
+                if move_sign > 0 and projected_encoder >= RIGHT_ENDSTOP:
+                    pan_dir = 0x03
+                    pan_speed = 0
+                    print(f"[ENDSTOP] Right boundary hit! Encoder: {current_encoder} >= {RIGHT_ENDSTOP}")
+                elif move_sign < 0 and projected_encoder <= LEFT_ENDSTOP:
+                    pan_dir = 0x03
+                    pan_speed = 0
+                    print(f"[ENDSTOP] Left boundary hit! Encoder: {current_encoder} <= {LEFT_ENDSTOP}")
                 else:
-                    pan_speed = pan_speed_val
-                
-                # Check left boundary (negative delta)
-                if projected_delta < -SAFE_LIMIT_STEPS:
-                    pan_speed = 0x00
-                    print(f"[ENDSTOP] Left boundary hit! Encoder delta: {projected_delta:+d} < {-SAFE_LIMIT_STEPS}")
-            else:
-                pan_dir = 0x03
+                    pan_speed = candidate_speed
                 
             if abs(error_y) > Settings.DEADBAND_Y:
                 tilt_dir = 0x02 if error_y > 0 else 0x01
                 tilt_ratio = min(abs(error_y) / screen_center_y, 1.0)
-                tilt_speed = max(int(tilt_ratio * Settings.MAX_TILT_SPEED), 0x02)
-            else:
-                tilt_dir = 0x03
+                tilt_speed = max(int(tilt_ratio * Settings.MAX_TILT_SPEED), 2)
                 
             xc_controller.move(pan_dir, tilt_dir, pan_speed, tilt_speed)
             break
@@ -432,23 +429,18 @@ while True:
         if current_zone != target_zone:
             time_elapsed = time.time() - last_switch_time
             if time_elapsed >= Settings.SWITCH_DEBOUNCE_SECONDS:
-                # Query current encoder position for boundary check
-                current_encoder = xc_controller.get_encoder_position()["pan"]
-                encoder_delta = current_encoder - CENTER_ENCODER
-                
-                # Calculate movement impact on encoder position
                 x_delta = target_last_x - screen_center_x
-                max_encoder_delta = abs(encoder_delta) * 0.02  # Rough estimate of movement per frame
+                move_sign = 1 if x_delta > 0 else -1
+                projected_encoder = current_encoder + move_sign * max(1, abs(x_delta) // 20)
                 
-                projected_new_delta = encoder_delta + (x_delta / abs(x_delta) if x_delta != 0 else 1) * max_encoder_delta
-                
-                if abs(projected_new_delta) > SAFE_LIMIT_STEPS:
-                    xc_controller.move(0x03, 0x03, 0x00, 0x03)  # Stop pan, continue tilt
-                    print(f"[ENDSTOP ZONE] Blocked zone switch! Encoder delta {encoder_delta:+d} would exceed ±{SAFE_LIMIT_STEPS}")
+                if (move_sign > 0 and projected_encoder >= RIGHT_ENDSTOP) or \
+                   (move_sign < 0 and projected_encoder <= LEFT_ENDSTOP):
+                    xc_controller.move(0x03, 0x03, 0, 0)
+                    print(f"[ENDSTOP ZONE] Blocked zone switch at encoder {current_encoder}")
                 else:
                     y_delta = screen_center_y - target_y
                     pan_speed = min(abs(x_delta) // 20, Settings.MAX_PAN_SPEED)
-                    tilt_speed = abs(y_delta) // 15 if y_delta > 0 else 0x03
+                    tilt_speed = min(abs(y_delta) // 15, Settings.MAX_TILT_SPEED) if abs(y_delta) > Settings.DEADBAND_Y else 0
                     
                     pan_dir = 2 if x_delta > 0 else 1
                     tilt_dir = 2 if y_delta > 0 else 1
@@ -463,32 +455,33 @@ while True:
         in_scan_mode = True
         scan_start_time = time.time()
         
-        if target_lost_side == 0 or target_last_x < screen_center_x:
-            target_lost_side = -1
-        else:
+        if target_lost_side == 0:
+            target_lost_side = -1 if target_last_x < screen_center_x else 1
+
+    if not target_found and in_scan_mode:
+        scan_speed = min(int(Settings.MAX_PAN_SPEED * Settings.SCAN_SPEED_MULTIPLIER), 100)
+        
+        # Reverse scan direction if an encoder endstop is reached during scan
+        if target_lost_side < 0 and current_encoder <= LEFT_ENDSTOP:
             target_lost_side = 1
-        
+            scan_start_time = time.time()
+        elif target_lost_side > 0 and current_encoder >= RIGHT_ENDSTOP:
+            target_lost_side = -1
+            scan_start_time = time.time()
+
         if target_lost_side < 0:
-            xc_controller.move(0x01, 0x03, int(Settings.MAX_PAN_SPEED * Settings.SCAN_SPEED_MULTIPLIER), 0x03)
+            xc_controller.move(0x01, 0x03, scan_speed, 0)
         else:
-            xc_controller.move(0x02, 0x03, int(Settings.MAX_PAN_SPEED * Settings.SCAN_SPEED_MULTIPLIER), 0x03)
-    
-    elif in_scan_mode:
-        if target_lost_side < 0:
-            xc_controller.move(0x01, 0x03, int(Settings.MAX_PAN_SPEED * Settings.SCAN_SPEED_MULTIPLIER), 0x03)
-        else:
-            xc_controller.move(0x02, 0x03, int(Settings.MAX_PAN_SPEED * Settings.SCAN_SPEED_MULTIPLIER), 0x03)
+            xc_controller.move(0x02, 0x03, scan_speed, 0)
         
-        time_since_target_lost = time.time() - scan_start_time
-        if time_since_target_lost >= Settings.SCAN_DURATION_SECONDS:
+        if (time.time() - scan_start_time) >= Settings.SCAN_DURATION_SECONDS:
             in_scan_mode = False
             target_lost_side *= -1
-    else:
-        xc_controller.move(0x03, 0x03, 0x00, 0x03)
     
     if not target_found and not in_scan_mode:
-        xc_controller.move(0x03, 0x03, 0x00, 0x03)
+        xc_controller.stop()
     
+    # Draw overlays
     cv2.rectangle(annotated_frame,
                   (screen_center_x - Settings.DEADBAND_X, screen_center_y - Settings.DEADBAND_Y),
                   (screen_center_x + Settings.DEADBAND_X, screen_center_y + Settings.DEADBAND_Y),
@@ -507,41 +500,34 @@ while True:
              (0, 255, 0), 2)
     
     if in_scan_mode:
-         time_remaining = int(Settings.SCAN_DURATION_SECONDS - (time.time() - scan_start_time))
-         cv2.putText(annotated_frame, f"SCAN MODE: {time_remaining}s", (10, height-30), 
-                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        time_remaining = max(0, int(Settings.SCAN_DURATION_SECONDS - (time.time() - scan_start_time)))
+        cv2.putText(annotated_frame, f"SCAN MODE: {time_remaining}s", (10, height - 30), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     
-    if DEBUG_ENCODER_TRACKING and angle_tracking_initialized:
-        # Query current encoder position
-        current_encoder = xc_controller.get_encoder_position()["pan"]
-        encoder_delta = current_encoder - CENTER_ENCODER
+    if DEBUG_ENCODER_TRACKING:
+        warning_steps = int(SAFE_LIMIT_STEPS * 0.95)
         
-        boundary_steps = SAFE_LIMIT_STEPS
-        warning_steps = int(boundary_steps * 0.95)  # 95% warning threshold
-        
-        # Display encoder-based debug info at top-left
         cv2.putText(annotated_frame, f"ENC: {current_encoder:+d}", (10, 60), 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         cv2.putText(annotated_frame, f"DELTA: {encoder_delta:+d} steps", (10, 90), 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-        cv2.putText(annotated_frame, f"LIM: ±{SAFE_LIMIT_STEPS} steps", (10, 120), 
+        cv2.putText(annotated_frame, f"LIM: {LEFT_ENDSTOP} to {RIGHT_ENDSTOP}", (10, 120), 
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
         
-        # Draw encoder-based warning line at 95% threshold
         if abs(encoder_delta) > warning_steps:
-            warning_text = f"WARNING: {int(100 - (abs(encoder_delta)/SAFE_LIMIT_STEPS*100))}%"
-            cv2.putText(annotated_frame, warning_text, (10, height-30), 
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            remaining_pct = max(0, int(100 - (abs(encoder_delta) / SAFE_LIMIT_STEPS * 100)))
+            cv2.putText(annotated_frame, f"WARNING: {remaining_pct}% margin left", (10, height - 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     
     cv2.imshow("Canon CR-N300 Auto-Tracking", annotated_frame)
     
     if frame_count % 5 == 0:
         if cv2.waitKey(1) & 0xFF == ord("q"):
-            xc_controller.stop()
+            xc_controller.close()
             stream.stop()
             print("\nExiting...")
             break
 
-# Release resources
+xc_controller.close()
 stream.stop()
 cv2.destroyAllWindows()
