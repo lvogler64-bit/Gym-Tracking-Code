@@ -1,6 +1,6 @@
 """
-AutoTrackingV1.py
-==================
+AutoTrackingV1_2.py
+====================
 Canon CR-N300 Auto-Tracking System using XC Protocol with encoder-based tracking.
 
 This script controls a Canon PTZ camera via HTTP XC Protocol for live RTSP streams.
@@ -242,6 +242,7 @@ def load_model(model_path):
 SCRIPT_DIR = Path(__file__).resolve().parent
 MODEL_PATH = SCRIPT_DIR / "Setv9_v5_E300_ActionBallUpWeightP55.pt"
 
+
 # =============================================================================
 # THREADED CAMERA STREAM (Low-Latency RTSP)
 # =============================================================================
@@ -301,15 +302,12 @@ class InferenceWorker:
     """Runs YOLO inference in a dedicated background thread.
 
     The control loop pushes frames onto a bounded queue and never blocks on
-    inference; the latest completed result is exposed via get_latest(). This
-    preserves the original "inference every 2nd frame" cadence (the caller gates
-    submissions) while removing inference latency from the hot path.
+    inference; the latest completed result is exposed via get_latest().
     """
 
     def __init__(self, model, device):
         self.model = model
         self.device = device
-        # Hold at most one pending + one in-flight frame so the latest always wins.
         self._queue = collections.deque(maxlen=2)
         self._lock = threading.Lock()
         self._latest_result = None
@@ -350,59 +348,16 @@ class InferenceWorker:
 
 
 # =============================================================================
-# RENDER THREAD (Decoupled GUI Display)
-# =============================================================================
-
-class RenderThread:
-    """Consumes annotated frames and owns all GUI calls.
-
-    cv2.imshow / cv2.waitKey block the calling thread; moving them here keeps the
-    control loop free of GUI contention (and avoids calling imshow from two
-    threads). A 'q' keypress sets should_exit() so the control loop can shut down
-    cleanly.
-    """
-
-    def __init__(self, window_name: str):
-        self.window_name = window_name
-        self._queue = collections.deque(maxlen=2)
-        self._stopped = False
-        self._should_exit = False
-        self.displayed_frames = 0
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def submit(self, frame):
-        """Non-blocking push of an annotated frame for display."""
-        try:
-            self._queue.append(frame)
-        except Exception:
-            pass
-
-    def should_exit(self) -> bool:
-        return self._should_exit
-
-    def request_exit(self):
-        self._stopped = True
-
-    def _run(self):
-        while not self._stopped:
-            try:
-                frame = self._queue.popleft()
-            except IndexError:
-                time.sleep(0.001)
-                continue
-            cv2.imshow(self.window_name, frame)
-            self.displayed_frames += 1
-            if self.displayed_frames % 5 == 0:
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    self._should_exit = True
-                    break
-        cv2.destroyAllWindows()
-
-
-# =============================================================================
 # MAIN EXECUTION LOOP
 # =============================================================================
+
+# Load YOLO model and start background inference worker
+model = None
+if ENABLE_MODEL_INFERENCE:
+    print(f"Loading model from: {MODEL_PATH}")
+    model = load_model(MODEL_PATH)
+
+inference_worker = InferenceWorker(model, device) if model is not None else None
 
 stream = ThreadedRTSPStream(Settings.RTSP_URL)
 
@@ -410,6 +365,9 @@ time.sleep(0.5)
 ret, initial_frame = stream.read_no_wait()
 if initial_frame is None:
     print("Error: Unable to connect to RTSP stream.")
+    if inference_worker is not None:
+        inference_worker.stop()
+    xc_controller.close()
     exit()
 
 height, width, _ = initial_frame.shape
@@ -428,6 +386,8 @@ target_lost_side = 0
 in_scan_mode = False
 scan_start_time = 0
 
+WINDOW_NAME = "Canon CR-N300 Auto-Tracking"
+
 print("=" * 60)
 print("Canon CR-N300 Auto-Tracking System (XC Protocol - Encoder Based)")
 print(f"Target Class: {Settings.TARGET_CLASS_NAME.upper()}")
@@ -440,8 +400,6 @@ print(f"Safe Range: ±{SAFE_LIMIT_STEPS} steps from center (100%)")
 
 initialize_camera_fixed_center()
 print("=" * 60)
-
-render_thread = RenderThread("Canon CR-N300 Auto-Tracking")
 
 while True:
     ret, frame = stream.read(wait=True)
@@ -466,7 +424,7 @@ while True:
     current_encoder = xc_controller.get_cached_position()["pan"]
     encoder_delta = current_encoder - CENTER_ENCODER
     
-    if latest_result is not None:
+    if latest_result is not None and model is not None:
         annotated_frame = latest_result.plot(img=annotated_frame)
         
         for box in latest_result.boxes:
@@ -626,15 +584,14 @@ while True:
             cv2.putText(annotated_frame, f"WARNING: {remaining_pct}% margin left", (10, height - 30), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     
-    # Hand the fully-annotated frame to the render thread so GUI calls never
-    # block the control loop.
-    if render_thread is not None:
-        render_thread.submit(annotated_frame)
-        if render_thread.should_exit():
-            print("\nExiting...")
-            break
+    # Render GUI directly on the main thread (required for macOS Cocoa/OpenCV)
+    cv2.imshow(WINDOW_NAME, annotated_frame)
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        print("\nExiting...")
+        break
 
+if inference_worker is not None:
+    inference_worker.stop()
 xc_controller.close()
 stream.stop()
-if render_thread is not None:
-    render_thread.request_exit()
+cv2.destroyAllWindows()
