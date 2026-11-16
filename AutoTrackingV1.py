@@ -7,6 +7,7 @@ This script controls a Canon PTZ camera via HTTP XC Protocol for live RTSP strea
 Uses hardcoded encoder values (-38 center, -3819 left, +3819 right) for 100% range utilization.
 """
 
+import collections
 import threading
 import time
 import urllib.request
@@ -240,11 +241,6 @@ def load_model(model_path):
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MODEL_PATH = SCRIPT_DIR / "Setv9_v5_E300_ActionBallUpWeightP55.pt"
-model = None
-if ENABLE_MODEL_INFERENCE:
-    print(f"Loading model from: {MODEL_PATH}")
-    model = load_model(MODEL_PATH)
-
 
 # =============================================================================
 # THREADED CAMERA STREAM (Low-Latency RTSP)
@@ -298,6 +294,113 @@ class ThreadedRTSPStream:
 
 
 # =============================================================================
+# BACKGROUND INFERENCE WORKER (Low-Latency, Non-Blocking)
+# =============================================================================
+
+class InferenceWorker:
+    """Runs YOLO inference in a dedicated background thread.
+
+    The control loop pushes frames onto a bounded queue and never blocks on
+    inference; the latest completed result is exposed via get_latest(). This
+    preserves the original "inference every 2nd frame" cadence (the caller gates
+    submissions) while removing inference latency from the hot path.
+    """
+
+    def __init__(self, model, device):
+        self.model = model
+        self.device = device
+        # Hold at most one pending + one in-flight frame so the latest always wins.
+        self._queue = collections.deque(maxlen=2)
+        self._lock = threading.Lock()
+        self._latest_result = None
+        self._stopped = False
+
+        if self.model is not None:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def submit(self, frame):
+        """Non-blocking push of a frame for inference (drops oldest when full)."""
+        try:
+            self._queue.append(frame)
+        except Exception:
+            pass
+
+    def get_latest(self):
+        """Return the most recent completed inference result (or None)."""
+        with self._lock:
+            return self._latest_result
+
+    def _run(self):
+        while not self._stopped:
+            try:
+                frame = self._queue.popleft()
+            except IndexError:
+                time.sleep(0.001)
+                continue
+            try:
+                results = self.model(frame, device=self.device, verbose=False)
+                with self._lock:
+                    self._latest_result = results[0]
+            except Exception as e:
+                print(f"[INFERENCE ERROR] {e}")
+
+    def stop(self):
+        self._stopped = True
+
+
+# =============================================================================
+# RENDER THREAD (Decoupled GUI Display)
+# =============================================================================
+
+class RenderThread:
+    """Consumes annotated frames and owns all GUI calls.
+
+    cv2.imshow / cv2.waitKey block the calling thread; moving them here keeps the
+    control loop free of GUI contention (and avoids calling imshow from two
+    threads). A 'q' keypress sets should_exit() so the control loop can shut down
+    cleanly.
+    """
+
+    def __init__(self, window_name: str):
+        self.window_name = window_name
+        self._queue = collections.deque(maxlen=2)
+        self._stopped = False
+        self._should_exit = False
+        self.displayed_frames = 0
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def submit(self, frame):
+        """Non-blocking push of an annotated frame for display."""
+        try:
+            self._queue.append(frame)
+        except Exception:
+            pass
+
+    def should_exit(self) -> bool:
+        return self._should_exit
+
+    def request_exit(self):
+        self._stopped = True
+
+    def _run(self):
+        while not self._stopped:
+            try:
+                frame = self._queue.popleft()
+            except IndexError:
+                time.sleep(0.001)
+                continue
+            cv2.imshow(self.window_name, frame)
+            self.displayed_frames += 1
+            if self.displayed_frames % 5 == 0:
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    self._should_exit = True
+                    break
+        cv2.destroyAllWindows()
+
+
+# =============================================================================
 # MAIN EXECUTION LOOP
 # =============================================================================
 
@@ -338,6 +441,8 @@ print(f"Safe Range: ±{SAFE_LIMIT_STEPS} steps from center (100%)")
 initialize_camera_fixed_center()
 print("=" * 60)
 
+render_thread = RenderThread("Canon CR-N300 Auto-Tracking")
+
 while True:
     ret, frame = stream.read(wait=True)
     if not ret or frame is None:
@@ -345,9 +450,11 @@ while True:
     
     frame_count += 1
     
-    if ENABLE_MODEL_INFERENCE and model is not None and frame_count % 2 == 0:
-        results = model(frame, device=device, verbose=False)
-        latest_result = results[0]
+    # Push even frames to the background inference worker; it stores the latest
+    # completed result so this loop never blocks on YOLO.
+    if inference_worker is not None and frame_count % 2 == 0:
+        inference_worker.submit(frame)
+    latest_result = inference_worker.get_latest() if inference_worker is not None else None
     
     target_found = False
     error_x = 0
@@ -519,15 +626,15 @@ while True:
             cv2.putText(annotated_frame, f"WARNING: {remaining_pct}% margin left", (10, height - 30), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
     
-    cv2.imshow("Canon CR-N300 Auto-Tracking", annotated_frame)
-    
-    if frame_count % 5 == 0:
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            xc_controller.close()
-            stream.stop()
+    # Hand the fully-annotated frame to the render thread so GUI calls never
+    # block the control loop.
+    if render_thread is not None:
+        render_thread.submit(annotated_frame)
+        if render_thread.should_exit():
             print("\nExiting...")
             break
 
 xc_controller.close()
 stream.stop()
-cv2.destroyAllWindows()
+if render_thread is not None:
+    render_thread.request_exit()
